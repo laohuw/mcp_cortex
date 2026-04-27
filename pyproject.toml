@@ -1,0 +1,38 @@
+# pyproject.toml for the Cortex Rules MCP Server
+# Managed by Poetry (https://python-poetry.org/)
+
+[tool.poetry]
+name = "mcp_cortex"
+version = "0.1.0"
+package-mode = false
+description = "MCP server for managing Prometheus alerting and recording rules in Cortex/Mimir"
+authors = ["Your Name <you@example.com>"]
+readme = "README.md"
+license = "MIT"
+homepage = "http://localhost:8000"
+repository = "https://github.com/laohuw/mcp_cortex"
+keywords = ["prometheus", "cortex", "mimir", "rules", "fastapi", "mcp"]
+
+[tool.poetry.dependencies]
+python = ">=3.12,<4.0"
+fastapi = "^0.136.0"
+uvicorn = "^0.44.0"
+httpx = "^0.28.1"
+pydantic = "^2.13.2"
+pyyaml = "^6.0.3"
+mcp = {extras = ["cli"], version = "^1.27.0"}
+anthropic = "^0.97.0"
+
+[tool.poetry.extras]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^7.4"
+pytest-asyncio = "^0.23"
+black = "^24.3"
+ruff = "^0.13"
+
+[build-system]
+requires = ["poetry-core>=1.6.0"]
+build-backend = "poetry.core.masonry.api"
+
+
