@@ -45,11 +45,13 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
-import anthropic
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client, StdioServerParameters
+from llm_backend import (
+    LLMBackend, make_user_message, make_assistant_message, make_tool_result_message
+)
 
 # ── Logging (file only — keep stdout clean) ────────────────────────────────────
 logging.basicConfig(
@@ -74,7 +76,7 @@ RED    = _c("91")
 BLUE   = _c("94")
 
 # ── Config ─────────────────────────────────────────────────────────────────────
-DEFAULT_MODEL         = os.environ.get("AGENT_MODEL", "claude-sonnet-4-20250514")
+DEFAULT_MODEL         = os.environ.get("AGENT_MODEL", "claude-sonnet-4-20250514")  # used by Anthropic backend only
 DEFAULT_MCP_URL       = os.environ.get("MCP_URL", "http://localhost:8000")
 DEFAULT_MAX_ITERATIONS= int(os.environ.get("MAX_ITERATIONS", "20"))
 
@@ -166,6 +168,265 @@ async def call_tool(session: ClientSession, name: str, args: dict) -> str:
     return output
 
 
+# ── Natural language rule parser ───────────────────────────────────────────────
+
+RULE_INTENTS = {
+    "create_alert":    "Create a new alerting rule",
+    "create_recording":"Create a new recording rule",
+    "delete_rule":     "Delete an existing rule",
+    "delete_group":    "Delete an entire rule group",
+    "update_rule":     "Update/replace an existing rule",
+    "query":           "Read-only query — list, show, export, validate",
+    "unknown":         "Could not determine intent",
+}
+
+NL_PARSE_SYSTEM = """
+You are an assistant that extracts structured rule management intents from
+natural language descriptions. You always respond with valid JSON only —
+no prose, no markdown fences, no explanation.
+
+Output schema (all fields optional unless marked required):
+{
+  "intent": "<one of: create_alert | create_recording | delete_rule | delete_group | update_rule | query | unknown>",
+  "confidence": 0.9,
+  "namespace": "<string>",
+  "group_name": "<string>",
+  "rule_name": "<string>",
+  "expr": "<PromQL expression>",
+  "severity": "<info | warning | critical>",
+  "for_duration": "<e.g. 5m, 1h>",
+  "summary": "<one-line human annotation>",
+  "description": "<longer annotation>",
+  "record_name": "<recording metric name, level:metric:operation format>",
+  "labels": {},
+  "interval": "<e.g. 1m, 30s>",
+  "threshold": "<numeric threshold from text>",
+  "missing_fields": ["<fields needed but not provided>"],
+  "ambiguities": ["<things that are unclear>"],
+  "plain_summary": "<one sentence describing what the user wants>"
+}
+"""
+
+NL_PARSE_PROMPT_TEMPLATE = """
+Parse the following natural language request into a structured rule management intent.
+
+Request: {request}
+
+Current context (may be empty):
+  Namespace: {namespace}
+  Group:     {group}
+
+Rules for PromQL generation:
+- Use node_cpu_seconds_total for CPU metrics
+- Use node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes for memory ratio
+- Use rate() for counters, histogram_quantile(0.99,...) for p99 latency
+- For percentages, compare as ratio (0.9 = 90%)
+- Always include a sensible for duration (5m for warnings, 2m for critical)
+"""
+
+
+async def parse_rule_intent(
+    client:    LLMBackend,
+    request:   str,
+    namespace: str = "",
+    group:     str = "",
+) -> dict:
+    prompt = NL_PARSE_PROMPT_TEMPLATE.format(
+        request=request, namespace=namespace, group=group
+    )
+    loop = asyncio.get_event_loop()
+    response_obj = loop.run_until_complete(
+        asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: client.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tools=[],
+                system_prompt=NL_PARSE_SYSTEM,
+                max_tokens=1024,
+            )
+        )
+    ) if not asyncio.get_event_loop().is_running() else None
+    # Fallback for when already inside async context
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        fut = pool.submit(client.chat,
+            messages=[{"role": "user", "content": prompt}],
+            tools=[],
+            system_prompt=NL_PARSE_SYSTEM,
+            max_tokens=1024,
+        )
+        response_obj = fut.result()
+    raw = response_obj.text.strip()
+    if raw.startswith("```"):
+        raw = "\n".join(raw.splitlines()[1:])
+    if raw.endswith("```"):
+        raw = raw[: raw.rfind("```")]
+    try:
+        return json.loads(raw.strip())
+    except json.JSONDecodeError as e:
+        logger.error("Failed to parse NL intent JSON: %s\nRaw: %s", e, raw)
+        return {"intent": "unknown", "confidence": 0.0, "plain_summary": request}
+
+
+def _ask_missing(field: str, hint: str = "") -> str:
+    prompt = f"  {YELLOW}?{RESET} {BOLD}{field}{RESET}"
+    if hint:
+        prompt += f" {DIM}({hint}){RESET}"
+    prompt += ": "
+    return input(prompt).strip()
+
+
+def _confirm(prompt: str) -> bool:
+    answer = input(f"  {YELLOW}?{RESET} {prompt} {DIM}[y/N]{RESET}: ").strip().lower()
+    return answer in ("y", "yes")
+
+
+def _show_parsed(parsed: dict):
+    intent   = parsed.get("intent", "unknown")
+    conf     = parsed.get("confidence", 0)
+    summary  = parsed.get("plain_summary", "")
+    conf_col = GREEN if conf >= 0.8 else YELLOW if conf >= 0.5 else RED
+
+    print(f"\n  {BOLD}Understood:{RESET} {summary}")
+    print(f"  {BOLD}Intent:{RESET}     {CYAN}{intent}{RESET}  "
+          f"({conf_col}confidence: {int(conf * 100)}%{RESET})")
+
+    fields = {
+        "namespace": parsed.get("namespace"),
+        "group":     parsed.get("group_name"),
+        "rule name": parsed.get("rule_name") or parsed.get("record_name"),
+        "expr":      parsed.get("expr"),
+        "severity":  parsed.get("severity"),
+        "for":       parsed.get("for_duration"),
+        "summary":   parsed.get("summary"),
+        "interval":  parsed.get("interval"),
+    }
+    print()
+    for k, v in fields.items():
+        if v:
+            print(f"  {DIM}{k:<12}{RESET} {v}")
+
+    missing = parsed.get("missing_fields", [])
+    ambigu  = parsed.get("ambiguities", [])
+    if missing:
+        print(f"\n  {YELLOW}Missing:{RESET} {', '.join(missing)}")
+    if ambigu:
+        print(f"  {YELLOW}Unclear:{RESET}")
+        for a in ambigu:
+            print(f"    • {DIM}{a}{RESET}")
+    print()
+
+
+async def handle_nl_rule(
+    client:  LLMBackend,
+    session: ClientSession,
+    tools:   list[dict],
+    request: str,
+    verbose: bool = False,
+) -> str:
+    print(f"\n{DIM}Parsing intent…{RESET}", flush=True)
+    parsed = await parse_rule_intent(client, request)
+    intent = parsed.get("intent", "unknown")
+
+    if intent in ("query", "unknown"):
+        return await run_agent_query(client, session, tools, request, verbose=verbose)
+
+    _show_parsed(parsed)
+
+    def get(field: str, hint: str = "") -> str:
+        val = parsed.get(field, "")
+        return (val.strip() if isinstance(val, str) and val.strip() else "") or _ask_missing(field, hint)
+
+    namespace  = get("namespace",  "e.g. platform")
+    group_name = get("group_name", "e.g. cpu-alerts")
+    rule_name  = ""
+
+    if intent in ("delete_rule", "update_rule", "create_alert", "create_recording"):
+        rule_name = (
+            parsed.get("rule_name") or
+            parsed.get("record_name") or
+            _ask_missing("rule name", "alert name or recording metric name")
+        )
+
+    expr = severity = for_dur = summary = description = record_name = interval = ""
+
+    if intent in ("create_alert", "update_rule"):
+        expr        = get("expr",     "PromQL expression")
+        severity    = parsed.get("severity")     or _ask_missing("severity",    "info/warning/critical")
+        for_dur     = parsed.get("for_duration") or _ask_missing("for",         "e.g. 5m")
+        summary     = parsed.get("summary")      or _ask_missing("summary",     "one-line description")
+        description = parsed.get("description",  "")
+
+    if intent == "create_recording":
+        expr        = get("expr", "PromQL aggregation expression")
+        record_name = parsed.get("record_name") or _ask_missing("record_name", "level:metric:operation")
+        interval    = parsed.get("interval", "1m")
+
+    print_divider()
+    action_map = {
+        "create_alert":     f"create alerting rule  '{rule_name}'  in {namespace}/{group_name}",
+        "create_recording": f"create recording rule '{record_name}' in {namespace}/{group_name}",
+        "delete_rule":      f"DELETE rule '{rule_name}' from {namespace}/{group_name}",
+        "delete_group":     f"DELETE entire group '{group_name}' from namespace '{namespace}'",
+        "update_rule":      f"update rule '{rule_name}' in {namespace}/{group_name}",
+    }
+    action_label = action_map.get(intent, intent)
+    is_destructive = intent in ("delete_rule", "delete_group")
+    colour = RED if is_destructive else CYAN
+    print(f"  {BOLD}Action:{RESET} {colour}{action_label}{RESET}\n")
+
+    if not _confirm("Proceed?"):
+        return "Cancelled — no changes made."
+
+    if intent == "create_alert":
+        agent_query = (
+            f"Create an alerting rule with these exact parameters:\n"
+            f"  namespace:    {namespace}\n"
+            f"  group_name:   {group_name}\n"
+            f"  alert_name:   {rule_name}\n"
+            f"  expr:         {expr}\n"
+            f"  severity:     {severity}\n"
+            f"  for_duration: {for_dur}\n"
+            f"  summary:      {summary}\n"
+            f"  description:  {description or '(none)'}\n\n"
+            f"Validate the PromQL first, then add the rule, then confirm by fetching the group."
+        )
+    elif intent == "create_recording":
+        agent_query = (
+            f"Create a recording rule with these exact parameters:\n"
+            f"  namespace:   {namespace}\n"
+            f"  group_name:  {group_name}\n"
+            f"  record_name: {record_name}\n"
+            f"  expr:        {expr}\n"
+            f"  interval:    {interval}\n\n"
+            f"Validate the PromQL first, then add the rule, then confirm by fetching the group."
+        )
+    elif intent == "delete_rule":
+        agent_query = (
+            f"Delete the rule named '{rule_name}' from group '{group_name}' "
+            f"in namespace '{namespace}'. Then confirm by fetching the group."
+        )
+    elif intent == "delete_group":
+        agent_query = (
+            f"Delete the entire rule group '{group_name}' from namespace '{namespace}'."
+        )
+    elif intent == "update_rule":
+        agent_query = (
+            f"Update the alerting rule '{rule_name}' in group '{group_name}' "
+            f"namespace '{namespace}' with these new values:\n"
+            f"  expr:         {expr}\n"
+            f"  severity:     {severity}\n"
+            f"  for_duration: {for_dur}\n"
+            f"  summary:      {summary}\n\n"
+            f"Validate PromQL first, then update, then confirm by fetching the group."
+        )
+    else:
+        agent_query = request
+
+    logger.info("NL rule intent=%s agent_query=%s", intent, agent_query[:200])
+    return await run_agent_query(client, session, tools, agent_query, verbose=verbose)
+
+
 # ── UI helpers ─────────────────────────────────────────────────────────────────
 
 def print_banner():
@@ -232,7 +493,7 @@ def print_iteration(i: int, max_i: int):
 # ── Agentic loop ───────────────────────────────────────────────────────────────
 
 async def run_agent_query(
-    client:    anthropic.Anthropic,
+    client:    LLMBackend,
     session:   ClientSession,
     tools:     list[dict],
     query:     str,
@@ -240,10 +501,10 @@ async def run_agent_query(
     verbose:   bool = False,
 ) -> str:
     """
-    Run a single query through the agentic loop.
-    Returns the final text response from Claude.
+    Run a single query through the agentic loop using any LLMBackend.
+    Returns the final text response.
     """
-    messages: list[dict] = [{"role": "user", "content": query}]
+    messages: list[dict] = [make_user_message(query)]
     final_response = ""
     iteration = 0
 
@@ -254,61 +515,44 @@ async def run_agent_query(
 
         logger.info("Agent iteration %d, messages=%d", iteration, len(messages))
 
-        response = client.messages.create(
-            model=DEFAULT_MODEL,
-            max_tokens=4096,
-            system=SYSTEM_PROMPT,
-            tools=tools,
-            messages=messages,
+        # run in executor so async loop is not blocked by sync LLM call
+        loop = asyncio.get_event_loop()
+        response = await loop.run_in_executor(
+            None,
+            lambda: client.chat(
+                messages=messages,
+                tools=tools,
+                system_prompt=SYSTEM_PROMPT,
+                max_tokens=4096,
+            )
         )
 
-        logger.info("stop_reason=%s content_blocks=%d", response.stop_reason, len(response.content))
+        logger.info("stop_reason=%s tool_calls=%d", response.stop_reason, len(response.tool_calls))
 
-        # Collect assistant message content
-        assistant_parts = []
-        tool_uses       = []
+        if response.text.strip():
+            if verbose:
+                print_thinking(response.text)
+            final_response = response.text
 
-        for block in response.content:
-            if block.type == "text":
-                if block.text.strip():
-                    if verbose:
-                        print_thinking(block.text)
-                    assistant_parts.append({"type": "text", "text": block.text})
-                    final_response = block.text  # keep latest text
+        # Append assistant turn using normalised helper
+        messages.append(make_assistant_message(response.text, response.tool_calls))
 
-            elif block.type == "tool_use":
-                tool_uses.append(block)
-                assistant_parts.append({
-                    "type":  "tool_use",
-                    "id":    block.id,
-                    "name":  block.name,
-                    "input": block.input,
-                })
-
-        # Append assistant turn
-        messages.append({"role": "assistant", "content": assistant_parts})
-
-        # If no tool calls — we're done
-        if response.stop_reason == "end_turn" or not tool_uses:
+        if not response.has_tool_calls:
             break
 
-        # Execute all tool calls and build tool_result turn
-        tool_results = []
-        for tu in tool_uses:
-            print_tool_call(tu.name, tu.input)
+        # Execute tool calls and collect results
+        results = []
+        for tc in response.tool_calls:
+            print_tool_call(tc["name"], tc["input"])
             try:
-                result = await call_tool(session, tu.name, tu.input)
+                result = await call_tool(session, tc["name"], tc["input"])
             except Exception as e:
                 result = f"ERROR: {e}"
-                logger.exception("Tool call failed: %s", tu.name)
-            print_tool_result(result, tu.name)
-            tool_results.append({
-                "type":        "tool_result",
-                "tool_use_id": tu.id,
-                "content":     result,
-            })
+                logger.exception("Tool call failed: %s", tc["name"])
+            print_tool_result(result, tc["name"])
+            results.append(result)
 
-        messages.append({"role": "user", "content": tool_results})
+        messages.append(make_tool_result_message(response.tool_calls, results))
 
     if iteration >= max_iter:
         final_response += f"\n\n_(reached max iterations: {max_iter})_"
@@ -339,7 +583,7 @@ HELP_TEXT = f"""
 
 
 async def repl(
-    client:   anthropic.Anthropic,
+    client:   LLMBackend,
     session:  ClientSession,
     tools:    list[dict],
     max_iter: int,
@@ -379,15 +623,29 @@ async def repl(
                 desc = t["description"].split(".")[0]  # first sentence
                 print(f"  {CYAN}•{RESET} {BOLD}{t['name']}{RESET}  {DIM}{desc}{RESET}")
             print()
-            continue
+
+        RULE_KEYWORDS = (
+            "add ", "create ", "make ", "define ", "set up ",
+            "delete ", "remove ", "drop ",
+            "update ", "change ", "modify ", "edit ",
+            "alert ", "alerting ", "recording ", "record ",
+        )
+        use_nl = any(query.lower().startswith(kw) or f" {kw}" in query.lower()
+                     for kw in RULE_KEYWORDS)
 
         print_divider()
         try:
-            answer = await run_agent_query(
-                client, session, tools, query,
-                max_iter=max_iter,
-                verbose=verbose,
-            )
+            if use_nl:
+                answer = await handle_nl_rule(
+                    client, session, tools, query, verbose=verbose
+                )
+            else:
+                answer = await run_agent_query(
+                    client, session, tools, query,
+                    max_iter=max_iter,
+                    verbose=verbose,
+                )
+            print_assistant(answer)
             print_assistant(answer)
         except anthropic.APIError as e:
             print_error(f"Anthropic API error: {e}")
@@ -410,7 +668,10 @@ async def main():
                         choices=["streamable", "sse", "stdio"])
     parser.add_argument("--cmd",       default=os.environ.get("MCP_CMD", ""),
                         help="Command to spawn MCP server (stdio transport)")
-    parser.add_argument("--model",     default=DEFAULT_MODEL,    help="Claude model to use")
+    parser.add_argument("--model",     default=DEFAULT_MODEL,    help="Model override (backend-specific)")
+    parser.add_argument("--backend",   default=os.environ.get("LLM_BACKEND", "anthropic"),
+                        choices=["anthropic", "ollama", "openai_compat"],
+                        help="LLM backend to use")
     parser.add_argument("--max-iter",  default=DEFAULT_MAX_ITERATIONS, type=int,
                         help="Max agentic loop iterations per query")
     parser.add_argument("-q", "--query", default="",
@@ -419,12 +680,16 @@ async def main():
                         help="Show thinking steps and all iterations")
     args = parser.parse_args()
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        print_error("ANTHROPIC_API_KEY environment variable is not set.")
-        sys.exit(1)
+    os.environ["LLM_BACKEND"] = args.backend
 
-    client = anthropic.Anthropic(api_key=api_key)
+    # Instantiate the LLM backend — validates config early
+    try:
+        client = LLMBackend.from_env()
+        backend_name = type(client).__name__
+        print(f"{DIM}LLM backend: {backend_name}{RESET}", flush=True)
+    except Exception as e:
+        print_error(f"Failed to initialise LLM backend: {e}")
+        sys.exit(1)
 
     print(f"{DIM}Connecting to MCP server ({args.transport}) …{RESET}", flush=True)
     try:

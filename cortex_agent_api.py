@@ -29,7 +29,7 @@ from typing import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-import anthropic
+from llm_backend import LLMBackend, make_user_message, make_assistant_message, make_tool_result_message
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -38,7 +38,7 @@ from pydantic import BaseModel
 
 # Import agent core — same directory
 sys.path.insert(0, os.path.dirname(__file__))
-from cortext_agent_with_parser import (
+from cortex_agent import (
     mcp_session, discover_tools, call_tool,
     parse_rule_intent, run_agent_query,
     SYSTEM_PROMPT, DEFAULT_MODEL, DEFAULT_MAX_ITERATIONS,
@@ -74,7 +74,7 @@ RULE_KEYWORDS = (
 _mcp_session_ctx = None   # the async context manager
 _mcp_session     = None   # the live ClientSession
 _tools: list[dict] = []
-_anthropic_client: anthropic.Anthropic | None = None
+_llm_backend: LLMBackend | None = None
 
 # Per-session conversation history: {session_id: [messages]}
 _conversations: dict[str, list[dict]] = {}
@@ -84,12 +84,13 @@ _conversations: dict[str, list[dict]] = {}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _mcp_session, _tools, _anthropic_client, _mcp_session_ctx
+    global _mcp_session, _tools, _llm_backend, _mcp_session_ctx
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        logger.error("ANTHROPIC_API_KEY not set — agent will not work.")
-    _anthropic_client = anthropic.Anthropic(api_key=api_key)
+    try:
+        _llm_backend = LLMBackend.from_env()
+        logger.info("LLM backend: %s", type(_llm_backend).__name__)
+    except Exception as e:
+        logger.error("Failed to initialise LLM backend: %s", e)
 
     logger.info("Connecting to MCP server (%s) at %s …", MCP_TRANSPORT, MCP_URL)
     try:
@@ -154,7 +155,7 @@ async def agent_stream(
     def sse(payload: dict) -> str:
         return f"data: {json.dumps(payload)}\n\n"
 
-    if not _anthropic_client or not _mcp_session:
+    if not _llm_backend or not _mcp_session:
         yield sse({"type": "error", "message": "Agent not ready — check server logs."})
         return
 
@@ -169,7 +170,7 @@ async def agent_stream(
 
     if is_rule_op:
         try:
-            parsed = await parse_rule_intent(_anthropic_client, message)
+            parsed = await parse_rule_intent(_llm_backend, message)
             yield sse({"type": "intent", "parsed": parsed})
         except Exception as e:
             logger.warning("Intent parse failed: %s", e)
@@ -189,69 +190,53 @@ async def agent_stream(
             iteration += 1
             logger.info("Session %s iter %d", session_id, iteration)
 
-            response = _anthropic_client.messages.create(
-                model=DEFAULT_MODEL,
-                max_tokens=4096,
-                system=SYSTEM_PROMPT,
-                tools=_tools,
-                messages=history,
+            # Call LLM backend in thread executor (backends are sync)
+            loop = asyncio.get_event_loop()
+            response = await loop.run_in_executor(
+                None,
+                lambda: _llm_backend.chat(
+                    messages=history,
+                    tools=_tools,
+                    system_prompt=SYSTEM_PROMPT,
+                    max_tokens=4096,
+                )
             )
 
-            assistant_parts = []
-            tool_uses       = []
+            if response.text.strip():
+                final_text = response.text
+                for word in response.text.split(" "):
+                    yield sse({"type": "token", "text": word + " "})
+                    await asyncio.sleep(0)
 
-            for block in response.content:
-                if block.type == "text" and block.text.strip():
-                    final_text = block.text
-                    # Stream text token by token (word-level for SSE)
-                    for word in block.text.split(" "):
-                        yield sse({"type": "token", "text": word + " "})
-                        await asyncio.sleep(0)  # yield control to event loop
+            history.append(make_assistant_message(response.text, response.tool_calls))
 
-                    assistant_parts.append({"type": "text", "text": block.text})
-
-                elif block.type == "tool_use":
-                    tool_uses.append(block)
-                    assistant_parts.append({
-                        "type": "tool_use",
-                        "id":   block.id,
-                        "name": block.name,
-                        "input": block.input,
-                    })
-
-            history.append({"role": "assistant", "content": assistant_parts})
-
-            if response.stop_reason == "end_turn" or not tool_uses:
+            if not response.has_tool_calls:
                 break
 
             # Execute tool calls
-            tool_results = []
-            for tu in tool_uses:
-                yield sse({"type": "tool_call", "name": tu.name, "args": tu.input})
+            results = []
+            for tc in response.tool_calls:
+                yield sse({"type": "tool_call", "name": tc["name"], "args": tc["input"]})
                 try:
-                    result = await call_tool(_mcp_session, tu.name, tu.input)
+                    result = await call_tool(_mcp_session, tc["name"], tc["input"])
                 except Exception as e:
                     result = f"ERROR: {e}"
-                    logger.exception("Tool call failed: %s", tu.name)
+                    logger.exception("Tool call failed: %s", tc["name"])
 
-                yield sse({"type": "tool_result", "name": tu.name, "result": result})
-                tool_calls_log.append({"name": tu.name, "args": tu.input, "result": result})
-                tool_results.append({
-                    "type":        "tool_result",
-                    "tool_use_id": tu.id,
-                    "content":     result,
-                })
+                yield sse({"type": "tool_result", "name": tc["name"], "result": result})
+                tool_calls_log.append({"name": tc["name"], "args": tc["input"], "result": result})
+                results.append(result)
 
-            history.append({"role": "user", "content": tool_results})
+            history.append(make_tool_result_message(response.tool_calls, results))
 
         # Persist updated history (cap at 40 messages to avoid context bloat)
         _conversations[session_id] = history[-40:]
 
         yield sse({"type": "done", "session_id": session_id, "tool_count": len(tool_calls_log)})
 
-    except anthropic.APIError as e:
-        logger.error("Anthropic API error: %s", e)
-        yield sse({"type": "error", "message": f"API error: {e}"})
+    except Exception as e:
+        logger.error("LLM API error: %s", e)
+        yield sse({"type": "error", "message": f"LLM error: {e}"})
     except Exception as e:
         logger.exception("Unexpected error in agent loop")
         yield sse({"type": "error", "message": str(e)})
@@ -337,7 +322,7 @@ async def status():
         "transport": MCP_TRANSPORT,
         "tools":     len(_tools),
         "sessions":  len(_conversations),
-        "model":     DEFAULT_MODEL,
+        "model":     type(_llm_backend).__name__ if _llm_backend else "none",
         "time":      datetime.utcnow().isoformat() + "Z",
     }
 

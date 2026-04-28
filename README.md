@@ -188,5 +188,6 @@ OLLAMA_MODEL=qwen2.5:14b          # best tool calling
 
 # ── LM Studio / vLLM / llama.cpp ─────────────────────────────
 LLM_BACKEND=openai_compat
-OPENAI_COMPAT_BASE_URL=http://localhost:1234   # LM Studio default
+OPENAI_COMPAT_BASE_URL=http://precision:1234   # LM Studio default
+OPENAI_COMPAT_MODEL=qwen2.5:14b
 OPENAI_COMPAT_MODEL=meta-llama-3.1-8b-instruct
